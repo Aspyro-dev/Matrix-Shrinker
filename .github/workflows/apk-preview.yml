@@ -1,0 +1,82 @@
+name: Publish installable APK preview
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apk-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk-preview
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Install Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
+      - name: Build and verify APK signature
+        run: |
+          ./gradlew :app:assembleDebug
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/Matrix-Shrinker-v1.0.0-preview.apk
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs dist/Matrix-Shrinker-v1.0.0-preview.apk
+          (cd dist && sha256sum Matrix-Shrinker-v1.0.0-preview.apk > SHA256SUMS.txt)
+      - name: Upload installable preview
+        uses: actions/upload-artifact@v6
+        with:
+          name: Matrix-Shrinker-preview
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Run unit tests and lint
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: preview-test-reports
+          path: app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: Matrix-Shrinker-preview
+          path: dist
+      - name: Verify checksum
+        run: cd dist && sha256sum -c SHA256SUMS.txt
+      - name: Publish preview to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=v1.0.0-preview
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Preview release already exists; refusing to replace its APK or signing identity."
+            exit 0
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease \
+            --title "Matrix Shrinker 1.0.0 Preview" \
+            --notes "Installable Android 10+ preview. Download the APK, not the source archive. Unit tests and lint passed for this build; the separate emulator codec test has not passed and real-device export is not yet verified. This APK is debug-signed with a temporary CI key. Future releases may require uninstalling this preview (which removes local usage history). SHA256SUMS.txt contains the APK checksum." \
+            dist/Matrix-Shrinker-v1.0.0-preview.apk dist/SHA256SUMS.txt
