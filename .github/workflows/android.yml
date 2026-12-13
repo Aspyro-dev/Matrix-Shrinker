@@ -20,23 +20,42 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
       - name: Install Android SDK and emulator image
         run: |
           echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
-      - name: Run unit tests, check lint and build APKs
-        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Start disposable test device
         run: |
           sudo chown "$USER" /dev/kvm
-          echo no | avdmanager create avd --name shrinker --package "system-images;android-35;google_apis;x86_64"
-          "$ANDROID_HOME/emulator/emulator" -avd shrinker -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          timeout 150 adb wait-for-device
-          timeout 240 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 3; done'
-          adb shell input keyevent 82
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd --force --name shrinker --device pixel_6 \
+            --path "$ANDROID_AVD_HOME/shrinker.avd" --package "system-images;android-35;google_apis;x86_64"
+          test -s "$ANDROID_AVD_HOME/shrinker.avd/config.ini"
+          printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' \
+            "$ANDROID_AVD_HOME/shrinker.avd" > "$ANDROID_AVD_HOME/shrinker.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd shrinker -no-window -no-snapshot -no-boot-anim \
+            -no-audio -gpu swiftshader -cores 2 -memory 2048 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          for attempt in {1..100}; do
+            kill -0 "$pid" || { tail -100 "$RUNNER_TEMP/emulator.log"; exit 1; }
+            if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then
+              adb shell input keyevent 82
+              exit 0
+            fi
+            sleep 3
+          done
+          tail -100 "$RUNNER_TEMP/emulator.log"
+          exit 1
       - name: Test MP4 encoding with audio and trimmed silent video
         run: ./gradlew :app:connectedDebugAndroidTest
+      - name: Run unit tests, check lint and build APKs
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
       - name: Upload diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v6
